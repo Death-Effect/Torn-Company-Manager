@@ -1,0 +1,1186 @@
+// ==UserScript==
+// @name         Torn Company Manager
+// @namespace    local.torn.company.manager
+// @version      1.0.6
+// @description  Private, read-only company dashboard for any Torn company type.
+// @match        https://www.torn.com/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @connect      api.torn.com
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  const STORE = {
+    key: 'tcm_api_key', company: 'tcm_company_id', history: 'tcm_history_v1', launcher: 'tcm_launcher_position_v1', stockDays: 'tcm_stock_days_v1'
+  };
+  const API = 'https://api.torn.com/v2';
+
+  const read = (k, fallback = '') => {
+    try {
+      return typeof GM_getValue === 'function'
+        ? GM_getValue(k, fallback)
+        : (localStorage.getItem(k) ?? fallback);
+    } catch {
+      return fallback;
+    }
+  };
+
+  const write = (k, v) => {
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(k, v);
+      else localStorage.setItem(k, v);
+    } catch {
+      localStorage.setItem(k, v);
+    }
+  };
+
+  const del = k => {
+    try {
+      if (typeof GM_deleteValue === 'function') GM_deleteValue(k);
+      else localStorage.removeItem(k);
+    } catch {
+      localStorage.removeItem(k);
+    }
+  };
+
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+
+  const num = v => Number.isFinite(Number(v)) ? Number(v) : null;
+  const unwrap = j => j?.company ?? j?.data?.company ?? j?.data ?? j;
+  const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
+
+  async function api(path, key) {
+    const url = `${API}${path}${path.includes('?') ? '&' : '?'}key=${encodeURIComponent(key)}`;
+    const res = await fetch(url, { credentials: 'omit' });
+    const json = await res.json();
+
+    if (!res.ok || json?.error) {
+      throw new Error(json?.error?.error ?? `Torn API returned HTTP ${res.status}`);
+    }
+
+    return json;
+  }
+
+  async function apiV1CompanyProfile(key) {
+    const url = `https://api.torn.com/company/?selections=profile&key=${encodeURIComponent(key)}`;
+    const res = await fetch(url, { credentials: 'omit' });
+    const json = await res.json();
+
+    if (!res.ok || json?.error) {
+      throw new Error(json?.error?.error ?? `Torn API returned HTTP ${res.status}`);
+    }
+
+    return json?.company ?? {};
+  }
+
+  function employeeRowsFrom(response) {
+    const candidates = [
+      response?.employees,
+      response?.company_employees,
+      response?.data?.employees,
+      response?.data?.company_employees,
+      response?.company?.employees,
+      response?.data?.company?.employees,
+      response
+    ];
+
+    for (const candidate of candidates) {
+      if (Array.isArray(candidate)) {
+        return candidate.map((e, i) => ({
+          ...e,
+          _employeeId: e?.id ?? e?.user_id ?? i + 1
+        }));
+      }
+
+      if (candidate && typeof candidate === 'object' && Object.keys(candidate).length) {
+        const values = Object.entries(candidate)
+          .filter(([, v]) => v && typeof v === 'object');
+
+        if (values.length) {
+          return values.map(([id, e]) => ({
+            ...e,
+            _employeeId: e.id ?? e.user_id ?? id
+          }));
+        }
+      }
+    }
+
+    return [];
+  }
+
+  function displayPosition(e) {
+    const candidates = [
+      e.position, e.role, e.job_position, e.company_position,
+      e.job?.position, e.job?.name, e.job?.title,
+      e.position?.name, e.position?.title,
+      e.role?.name, e.role?.title
+    ];
+
+    for (const value of candidates) {
+      if (typeof value === 'string' && value.trim()) return value.trim();
+      if (typeof value === 'number' && Number.isFinite(value)) return `Position ${value}`;
+
+      if (value && typeof value === 'object') {
+        const label = value.name ?? value.title ?? value.description ?? value.label;
+        if (typeof label === 'string' && label.trim()) return label.trim();
+      }
+    }
+
+    return 'Not provided by API';
+  }
+
+  function firstNumberDeep(obj, wanted, depth = 0) {
+    if (!obj || typeof obj !== 'object' || depth > 5) return null;
+
+    for (const [key, value] of Object.entries(obj)) {
+      if (wanted.includes(key.toLowerCase())) {
+        if (typeof value === 'number' && Number.isFinite(value)) return value;
+
+        if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) {
+          return Number(value);
+        }
+
+        if (value && typeof value === 'object') {
+          for (const sub of ['stars', 'star', 'rating', 'level', 'value', 'amount']) {
+            const n = num(value[sub]);
+            if (n !== null) return n;
+          }
+        }
+      }
+
+      if (value && typeof value === 'object') {
+        const found = firstNumberDeep(value, wanted, depth + 1);
+        if (found !== null) return found;
+      }
+    }
+
+    return null;
+  }
+
+  // Employee addiction is read only from that employee's own returned record.
+  // It is deliberately not inferred from the company's overall effectiveness.
+  function employeeAddictionValue(employee) {
+    if (!employee || typeof employee !== 'object') return null;
+
+    return firstNumberDeep(employee, [
+      'addiction',
+      'addiction_penalty',
+      'addiction_modifier'
+    ]);
+  }
+
+  // Read a Torn tooltip only when it can be linked to the employee.
+  function pageTooltipAddiction(employee) {
+    if (!employee) return null;
+
+    const identity = [
+      String(employee.name || '').trim(),
+      String(employee.id || '').trim()
+    ].filter(x => x.length > 2);
+
+    const nodes = [
+      ...document.querySelectorAll(
+        '[title], [aria-label], [data-tooltip], [role="tooltip"], div, span'
+      )
+    ];
+
+    for (const node of nodes) {
+      const text = [
+        node.textContent,
+        node.getAttribute('title'),
+        node.getAttribute('aria-label'),
+        node.getAttribute('data-tooltip')
+      ].filter(Boolean).join(' ');
+
+      if (!/Addiction\s*:\s*[+-]?\d+/i.test(text)) continue;
+
+      const nearby = [
+        text,
+        node.parentElement?.textContent,
+        node.parentElement?.parentElement?.textContent
+      ].filter(Boolean).join(' ');
+
+      if (!identity.some(value => nearby.includes(value))) continue;
+
+      const match =
+        text.match(/Addiction\s*:\s*([+-]?\d+)/i) ||
+        nearby.match(/Addiction\s*:\s*([+-]?\d+)/i);
+
+      if (match) return Number(match[1]);
+    }
+
+    return null;
+  }
+
+  function normalizeEmployees(response) {
+    return employeeRowsFrom(response).map((e, i) => {
+      const effRaw = e.effectiveness ?? e.efficiency ?? e.value;
+
+      const eff = typeof effRaw === 'object' && effRaw
+        ? num(effRaw.total ?? effRaw.effectiveness)
+        : num(effRaw);
+
+      const inactive = num(e.days_inactive ?? e.daysInactive);
+
+      const employee = {
+        id: e._employeeId,
+        name: e.name ?? e.player_name ?? `Employee ${i + 1}`,
+        position: displayPosition(e),
+        effectiveness: eff,
+        inactiveDays: inactive,
+        addiction: employeeAddictionValue(e),
+        raw: e
+      };
+
+      if (employee.addiction === null) {
+        employee.addiction = pageTooltipAddiction(employee);
+      }
+
+      return employee;
+    });
+  }
+
+  function summarize(profile, employees) {
+    const effs = employees
+      .map(e => e.effectiveness)
+      .filter(v => v !== null);
+
+    const inactive = employees.filter(
+      e => e.inactiveDays !== null && e.inactiveDays > 3
+    ).length;
+
+    const profileName =
+      profile.name ??
+      profile.company_name ??
+      profile.company?.name ??
+      'Torn company';
+
+    const type =
+      profile.company_type ??
+      profile.type ??
+      profile.company_type_name ??
+      profile.company?.type ??
+      'Unknown company type';
+
+    const ratingKeys = [
+      'rating', 'stars', 'star_rating', 'company_rating', 'rating_level'
+    ];
+
+    const rating =
+      firstNumberDeep(profile, ratingKeys) ??
+      firstNumberDeep(profile?.company, ratingKeys) ??
+      firstNumberDeep(profile?.profile, ratingKeys);
+
+    return {
+      name: profileName,
+      type: typeof type === 'object'
+        ? (type.name ?? type.title ?? type.value ?? 'Unknown company type')
+        : type,
+      stars: rating,
+      employees: employees.length ||
+        num(profile.employees ?? profile.company?.employees) || 0,
+      capacity: num(
+        profile.max_employees ??
+        profile.employee_capacity ??
+        profile.company?.max_employees
+      ),
+      avgEffectiveness: effs.length
+        ? effs.reduce((a, b) => a + b, 0) / effs.length
+        : null,
+      inactive,
+      effCount: effs.length
+    };
+  }
+
+  function historyRead() {
+    try {
+      return JSON.parse(read(STORE.history, '{}')) || {};
+    } catch {
+      return {};
+    }
+  }
+
+  function stockRowsFrom(response) {
+    if (!response || typeof response !== 'object') return [];
+
+    const candidates = [
+      response.stock,
+      response.company_stock,
+      response.data?.stock,
+      response.data?.company_stock,
+      response.company?.stock,
+      response.data?.company?.stock
+    ];
+
+    for (const candidate of candidates) {
+      if (Array.isArray(candidate)) return candidate;
+
+      if (candidate && typeof candidate === 'object') {
+        const rows = Object.entries(candidate)
+          .filter(([, v]) => v && typeof v === 'object')
+          .map(([id, v]) => ({ id: v.id ?? id, ...v }));
+
+        if (rows.length) return rows;
+      }
+    }
+
+    return [];
+  }
+
+  function normalizeStockRows(response) {
+    return stockRowsFrom(response).map((item, index) => ({
+      id: item.id ?? item.item_id ?? String(index),
+      name: item.name ?? item.item_name ?? `Stock item ${index + 1}`,
+      cost: num(item.cost ?? item.unit_cost),
+      rrp: num(item.rrp),
+      price: num(item.price ?? item.sell_price),
+      inStock: num(item.in_stock ?? item.inStock) ?? 0,
+      onOrder: num(item.on_order ?? item.onOrder) ?? 0,
+      soldAmount: num(item.sold_amount ?? item.soldAmount),
+      soldWorth: num(item.sold_worth ?? item.soldWorth)
+    }));
+  }
+
+  function saveSnapshot(companyId, summary, profile, stockRows = null) {
+    const all = historyRead();
+    const rows = all[companyId] ?? [];
+
+    rows.push({
+      day: today(),
+      employees: summary.employees,
+      avgEffectiveness: summary.avgEffectiveness,
+      income: num(profile.daily_income ?? profile.income),
+      customers: num(profile.daily_customers ?? profile.customers),
+      stock: Array.isArray(stockRows)
+        ? stockRows.map(x => ({
+            id: String(x.id),
+            soldAmount: x.soldAmount
+          }))
+        : null
+    });
+
+    const byDay = Object.fromEntries(rows.map(r => [r.day, r]));
+
+    all[companyId] = Object.values(byDay)
+      .sort((a, b) => a.day.localeCompare(b.day))
+      .slice(-90);
+
+    write(STORE.history, JSON.stringify(all));
+
+    return all[companyId];
+  }
+
+  function stockSalesHistory(history, itemId) {
+    const points = history
+      .filter(row => Array.isArray(row.stock))
+      .map(row => ({
+        day: row.day,
+        item: row.stock.find(x => String(x.id) === String(itemId))
+      }))
+      .filter(x =>
+        x.item &&
+        x.item.soldAmount !== null &&
+        x.item.soldAmount !== undefined
+      )
+      .sort((a, b) => a.day.localeCompare(b.day));
+
+    const daily = [];
+
+    for (let i = 1; i < points.length; i++) {
+      const previous = Number(points[i - 1].item.soldAmount);
+      const current = Number(points[i].item.soldAmount);
+
+      if (!Number.isFinite(previous) || !Number.isFinite(current)) continue;
+
+      const sold = current >= previous
+        ? current - previous
+        : current;
+
+      daily.push({
+        day: points[i].day,
+        sold: Math.max(0, sold)
+      });
+    }
+
+    return daily.slice(-7);
+  }
+
+  function buildStockPlan(stockRows, history, profile, targetDays = 3) {
+    if (!stockRows.length) {
+      return {
+        status: 'not-required',
+        rows: [],
+        totalUnits: 0,
+        totalCost: 0,
+        note: 'This company has no stock items returned by Torn; stock ordering is not applicable.'
+      };
+    }
+
+    const storage = num(
+      profile.upgrades?.storage_space ??
+      profile.company_detailed?.upgrades?.storage_space ??
+      profile.details?.upgrades?.storage_space
+    );
+
+    let rows = stockRows.map(item => {
+      const sales = stockSalesHistory(history, item.id);
+      const weights = sales.map((x, i) => i + 1);
+      const weightTotal = weights.reduce((a, b) => a + b, 0);
+
+      const avgDaily = sales.length
+        ? sales.reduce((sum, x, i) => sum + x.sold * weights[i], 0) / weightTotal
+        : null;
+
+      const desired = avgDaily === null
+        ? null
+        : Math.max(0, Math.ceil(avgDaily * targetDays));
+
+      const buy = desired === null
+        ? null
+        : Math.max(0, desired - item.inStock - item.onOrder);
+
+      return {
+        ...item,
+        salesDays: sales.length,
+        avgDaily,
+        desired,
+        buy,
+        buyCost: buy === null || item.cost === null
+          ? null
+          : buy * item.cost
+      };
+    });
+
+    let totalUnits = rows.reduce((sum, x) => sum + (x.buy ?? 0), 0);
+    let totalCost = rows.reduce((sum, x) => sum + (x.buyCost ?? 0), 0);
+
+    let note = rows.some(x => x.salesDays < 2)
+      ? 'Recommendations improve as daily stock sales history accumulates. Items with fewer than two usable daily intervals are marked as waiting for data.'
+      : 'Recommended quantities use a weighted average of up to the last 7 daily sales intervals.';
+
+    if (storage !== null && storage >= 0) {
+      const occupied = stockRows.reduce(
+        (sum, x) => sum + x.inStock + x.onOrder,
+        0
+      );
+
+      const remaining = Math.max(0, storage - occupied);
+
+      if (totalUnits > remaining && totalUnits > 0) {
+        const scale = remaining / totalUnits;
+
+        rows = rows.map(x => ({
+          ...x,
+          buy: x.buy === null ? null : Math.floor(x.buy * scale),
+          buyCost: x.buy === null || x.cost === null
+            ? null
+            : Math.floor(x.buy * scale) * x.cost
+        }));
+
+        totalUnits = rows.reduce((sum, x) => sum + (x.buy ?? 0), 0);
+        totalCost = rows.reduce((sum, x) => sum + (x.buyCost ?? 0), 0);
+
+        note += ` Orders scaled down to fit remaining storage (${remaining} units available after current stock and open orders).`;
+      }
+    }
+
+    return { status: 'active', rows, totalUnits, totalCost, storage, note };
+  }
+
+  const money = value =>
+    value === null || value === undefined
+      ? '—'
+      : '$' + Math.round(value).toLocaleString('en-US');
+
+  function stockTable(plan) {
+    if (plan.status === 'not-required') {
+      return `<p>${esc(plan.note)}</p>`;
+    }
+
+    const rows = plan.rows.map(item => `
+      <tr>
+        <td>${esc(item.name)}</td>
+        <td>${item.inStock.toLocaleString()}</td>
+        <td>${item.onOrder.toLocaleString()}</td>
+        <td>${item.avgDaily === null ? 'Waiting for data' : item.avgDaily.toFixed(2)}</td>
+        <td>${item.buy === null ? '—' : item.buy.toLocaleString()}</td>
+        <td>${money(item.buyCost)}</td>
+      </tr>
+    `).join('');
+
+    return `
+      <div class="grid">
+        <div class="tile">
+          <div class="muted">Recommended units</div>
+          <strong>${plan.totalUnits.toLocaleString()}</strong>
+        </div>
+        <div class="tile">
+          <div class="muted">Estimated purchase cost</div>
+          <strong>${money(plan.totalCost)}</strong>
+        </div>
+        <div class="tile">
+          <div class="muted">Target coverage</div>
+          <strong>${plan.targetDays} days</strong>
+        </div>
+        ${plan.storage === null ? '' : `
+          <div class="tile">
+            <div class="muted">Storage capacity</div>
+            <strong>${plan.storage.toLocaleString()}</strong>
+          </div>
+        `}
+      </div>
+      <p class="muted">${esc(plan.note)}</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Product</th>
+              <th>In stock</th>
+              <th>On order</th>
+              <th>Avg. sold/day</th>
+              <th>Recommended buy</th>
+              <th>Estimated cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows || '<tr><td colspan="6">No stock items returned.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function recommendations(s, profile, stockPlan) {
+    const out = [];
+
+    if (s.employees === 0) {
+      out.push('No employee records were returned. Check that the company ID and API key are correct.');
+    }
+
+    if (s.avgEffectiveness === null) {
+      out.push('Employee effectiveness is not available from this API response. A director-level Limited, Custom or Full key may expose more detail.');
+    }
+
+    if (s.inactive > 0) {
+      out.push(`${s.inactive} employee(s) have more than 3 inactive days. Review their activity before making staffing decisions.`);
+    }
+
+    if (s.capacity && s.employees < s.capacity) {
+      out.push(`Staffing is ${s.employees}/${s.capacity}; check the company's role requirements before recruiting.`);
+    }
+
+    if (stockPlan?.status === 'active') {
+      const need = stockPlan.rows.filter(x => x.buy > 0).length;
+
+      out.push(
+        need
+          ? `${need} stock item(s) need replenishing for the selected coverage target.`
+          : 'Current stock and open orders cover the selected target, based on the available sales history.'
+      );
+    } else if (stockPlan?.status === 'not-required') {
+      out.push('Stock ordering is not applicable to this company type.');
+    } else if (stockPlan?.status === 'unavailable') {
+      out.push('Stock data could not be retrieved. A director-owned Limited, Custom or Full API key with the company stock selection is required.');
+    }
+
+    if (out.length === 0) {
+      out.push('No obvious issues detected from the fields currently available.');
+    }
+
+    return out;
+  }
+
+  const css = `
+    #tcm-launch {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 999999;
+      background: #315d86;
+      color: #fff;
+      border: 0;
+      border-radius: 7px;
+      padding: 10px 14px;
+      font: 700 14px Arial;
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      box-shadow: 0 3px 12px #0008;
+    }
+
+    #tcm-launch.tcm-dragging {
+      cursor: grabbing;
+      opacity: .9;
+    }
+
+    #tcm-panel {
+      position: fixed;
+      inset: 5vh 4vw;
+      z-index: 1000000;
+      background: #111923;
+      color: #f5f8fc;
+      border: 1px solid #71869a;
+      border-radius: 14px;
+      box-shadow: 0 10px 40px #000b;
+      font: 14px/1.5 Arial, sans-serif;
+      overflow: auto;
+      padding: 18px;
+      color-scheme: dark;
+    }
+
+    #tcm-panel * {
+      box-sizing: border-box;
+    }
+
+    #tcm-panel h2 {
+      margin: 0 0 12px;
+      color: #fff;
+      font-size: 20px;
+    }
+
+    #tcm-panel h3 {
+      margin: 18px 0 8px;
+      color: #b9dcff;
+      font-size: 16px;
+    }
+
+    #tcm-panel p,
+    #tcm-panel li,
+    #tcm-panel label,
+    #tcm-panel td {
+      color: #edf3fa;
+    }
+
+    #tcm-panel label {
+      display: block;
+      font-weight: 600;
+    }
+
+    #tcm-panel input {
+      background: #202d3a;
+      color: #fff;
+      border: 1px solid #8ba1b7;
+      border-radius: 7px;
+      padding: 10px;
+      width: 100%;
+      margin: 4px 0 10px;
+      font-size: 14px;
+    }
+
+    #tcm-panel input::placeholder {
+      color: #c0ccd8;
+      opacity: 1;
+    }
+
+    #tcm-panel button {
+      background: #315d86;
+      color: #fff;
+      border: 0;
+      border-radius: 7px;
+      padding: 9px 12px;
+      margin: 4px 6px 4px 0;
+      cursor: pointer;
+      font-weight: 700;
+    }
+
+    #tcm-panel button.secondary {
+      background: #3b4652;
+      color: #fff;
+    }
+
+    #tcm-panel .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px;
+    }
+
+    #tcm-panel .tile {
+      background: #1b2733;
+      border: 1px solid #52677b;
+      border-radius: 9px;
+      padding: 12px;
+      color: #fff;
+    }
+
+    #tcm-panel .tile strong {
+      display: block;
+      color: #fff;
+      font-size: 18px;
+      margin-top: 3px;
+    }
+
+    #tcm-panel .muted {
+      color: #c5d1dd;
+      font-size: 12px;
+    }
+
+    #tcm-panel .error {
+      color: #ffaaaa;
+      font-weight: 700;
+    }
+
+    #tcm-panel table {
+      border-collapse: collapse;
+      width: 100%;
+      font-size: 13px;
+      color: #f5f8fc;
+    }
+
+    #tcm-panel th {
+      color: #fff;
+      background: #26384a;
+      font-weight: 700;
+    }
+
+    #tcm-panel td,
+    #tcm-panel th {
+      padding: 8px;
+      border-bottom: 1px solid #526273;
+      text-align: left;
+    }
+
+    #tcm-panel tbody tr:nth-child(even) {
+      background: #192633;
+    }
+
+    #tcm-panel .bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    #tcm-panel .scroll {
+      overflow: auto;
+      max-height: 42vh;
+    }
+  `;
+
+  function ensureUI() {
+    if (document.getElementById('tcm-launch')) return;
+
+    const style = document.createElement('style');
+    style.textContent = css;
+    document.head.appendChild(style);
+
+    const launch = document.createElement('button');
+    launch.id = 'tcm-launch';
+    launch.textContent = 'Company Manager · drag to move';
+    document.body.appendChild(launch);
+
+    // Restore the launcher's saved screen position, if one exists.
+    try {
+      const saved = JSON.parse(read(STORE.launcher, 'null'));
+
+      if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
+        launch.style.left = `${Math.max(0, Math.min(saved.left, innerWidth - launch.offsetWidth))}px`;
+        launch.style.top = `${Math.max(0, Math.min(saved.top, innerHeight - launch.offsetHeight))}px`;
+        launch.style.right = 'auto';
+        launch.style.bottom = 'auto';
+      }
+    } catch {}
+
+    let drag = null;
+    let dragged = false;
+
+    launch.addEventListener('pointerdown', event => {
+      if (event.button !== 0 && event.pointerType === 'mouse') return;
+
+      const rect = launch.getBoundingClientRect();
+
+      drag = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        left: rect.left,
+        top: rect.top,
+        moved: false
+      };
+
+      dragged = false;
+      launch.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+
+    launch.addEventListener('pointermove', event => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+
+      drag.moved = true;
+      dragged = true;
+
+      const left = Math.max(
+        0,
+        Math.min(drag.left + dx, innerWidth - launch.offsetWidth)
+      );
+
+      const top = Math.max(
+        0,
+        Math.min(drag.top + dy, innerHeight - launch.offsetHeight)
+      );
+
+      launch.style.left = `${left}px`;
+      launch.style.top = `${top}px`;
+      launch.style.right = 'auto';
+      launch.style.bottom = 'auto';
+      launch.classList.add('tcm-dragging');
+    });
+
+    const finishDrag = event => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+
+      if (drag.moved) {
+        const rect = launch.getBoundingClientRect();
+
+        write(STORE.launcher, JSON.stringify({
+          left: rect.left,
+          top: rect.top
+        }));
+      }
+
+      drag = null;
+      launch.classList.remove('tcm-dragging');
+    };
+
+    launch.addEventListener('pointerup', finishDrag);
+    launch.addEventListener('pointercancel', finishDrag);
+
+    launch.addEventListener('click', event => {
+      if (dragged) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        dragged = false;
+        return;
+      }
+
+      openPanel();
+    });
+
+    window.addEventListener('resize', () => {
+      if (!launch.isConnected || !launch.style.left) return;
+
+      const rect = launch.getBoundingClientRect();
+
+      const left = Math.max(
+        0,
+        Math.min(rect.left, innerWidth - launch.offsetWidth)
+      );
+
+      const top = Math.max(
+        0,
+        Math.min(rect.top, innerHeight - launch.offsetHeight)
+      );
+
+      launch.style.left = `${left}px`;
+      launch.style.top = `${top}px`;
+
+      write(STORE.launcher, JSON.stringify({ left, top }));
+    });
+  }
+
+  function openPanel() {
+    if (document.getElementById('tcm-panel')) return;
+
+    const panel = document.createElement('section');
+    panel.id = 'tcm-panel';
+
+    panel.innerHTML = `
+      <div class="bar">
+        <h2>Torn Company Manager</h2>
+        <button class="secondary" id="tcm-close">Close ✕</button>
+      </div>
+
+      <p class="muted">
+        Read-only dashboard. Your API key and history are stored locally
+        in this browser/userscript manager. Nothing is sent to a third-party server.
+      </p>
+
+      <label>
+        Personal Torn API key
+        <input id="tcm-key" type="password" autocomplete="off"
+          value="${esc(read(STORE.key))}" placeholder="Paste your API key">
+      </label>
+
+      <label>
+        Company ID
+        <input id="tcm-company" inputmode="numeric"
+          value="${esc(read(STORE.company, ''))}" placeholder="e.g. 108345">
+      </label>
+
+      <button id="tcm-save">Save settings</button>
+      <button id="tcm-refresh">Refresh company data</button>
+      <button class="secondary" id="tcm-forget">Forget local key</button>
+
+      <div id="tcm-output" class="muted">
+        Enter your API key and company ID, then refresh.
+      </div>
+    `;
+
+    document.body.appendChild(panel);
+
+    panel.querySelector('#tcm-close').onclick = () => panel.remove();
+
+    panel.querySelector('#tcm-save').onclick = () => {
+      write(STORE.key, panel.querySelector('#tcm-key').value.trim());
+      write(STORE.company, panel.querySelector('#tcm-company').value.trim());
+      status('Settings saved locally.');
+    };
+
+    panel.querySelector('#tcm-forget').onclick = () => {
+      del(STORE.key);
+      panel.querySelector('#tcm-key').value = '';
+      status('Local API key forgotten.');
+    };
+
+    panel.querySelector('#tcm-refresh').onclick = refresh;
+
+    function status(t, error = false) {
+      const o = panel.querySelector('#tcm-output');
+
+      if (o) {
+        o.innerHTML = `<p class="${error ? 'error' : ''}">${esc(t)}</p>`;
+      }
+    }
+
+    async function refresh() {
+      const key = panel.querySelector('#tcm-key').value.trim();
+      const id = panel.querySelector('#tcm-company').value.trim();
+
+      if (!key || !/^\d+$/.test(id)) {
+        status('Enter a valid API key and numeric company ID.', true);
+        return;
+      }
+
+      write(STORE.key, key);
+      write(STORE.company, id);
+      status('Contacting Torn API…');
+
+      try {
+        const [pData, eData] = await Promise.all([
+          api(`/company/${encodeURIComponent(id)}/profile`, key),
+          api(`/company/${encodeURIComponent(id)}/employees`, key)
+        ]);
+
+        let profile = { ...pData, ...unwrap(pData) };
+        const employees = normalizeEmployees(eData);
+
+        let stockResponse = null;
+        let stockError = null;
+
+        try {
+          stockResponse = await api('/company/stock', key);
+        } catch (err) {
+          stockError = err;
+        }
+
+        const stockRows = stockResponse
+          ? normalizeStockRows(stockResponse)
+          : null;
+
+        // If v2 does not include the company rating/type, try the official v1 profile.
+        if (
+          firstNumberDeep(profile, [
+            'rating', 'stars', 'star_rating', 'company_rating', 'rating_level'
+          ]) === null ||
+          (profile.company_type === undefined && profile.type === undefined)
+        ) {
+          try {
+            const legacyCompany = await apiV1CompanyProfile(key);
+
+            profile = {
+              ...legacyCompany,
+              ...profile,
+              company: {
+                ...(legacyCompany || {}),
+                ...(profile.company || {})
+              }
+            };
+          } catch (_) {
+            // Keep the v2 data if the fallback is not permitted by this key.
+          }
+        }
+
+        const s = summarize(profile, employees);
+        const hist = saveSnapshot(id, s, profile, stockRows);
+
+        const stockPlan = stockRows === null
+          ? {
+              status: 'unavailable',
+              rows: [],
+              note: stockError?.message || 'Stock selection unavailable.'
+            }
+          : buildStockPlan(
+              stockRows,
+              hist,
+              profile,
+              Number(read(STORE.stockDays, 3)) || 3
+            );
+
+        stockPlan.targetDays = Number(read(STORE.stockDays, 3)) || 3;
+
+        const recs = recommendations(s, profile, stockPlan);
+
+        const historyRows = hist.slice(-14).map(r => `
+          <tr>
+            <td>${esc(r.day)}</td>
+            <td>${r.employees}</td>
+            <td>${r.avgEffectiveness === null ? '—' : r.avgEffectiveness.toFixed(2)}</td>
+          </tr>
+        `).join('');
+
+        const employeeRows = employees.map(e => `
+          <tr>
+            <td>${esc(e.name)}</td>
+            <td>${esc(e.position)}</td>
+            <td>${e.effectiveness === null ? '—' : e.effectiveness.toFixed(2)}</td>
+            <td>${e.inactiveDays === null ? '—' : e.inactiveDays}</td>
+            <td>${e.addiction === null
+              ? 'Unavailable'
+              : (e.addiction > 0 ? '+' : '') + e.addiction}</td>
+          </tr>
+        `).join('');
+
+        const metric = (label, value) => `
+          <div class="tile">
+            <div class="muted">${label}</div>
+            <strong>${value}</strong>
+          </div>
+        `;
+
+        panel.querySelector('#tcm-output').innerHTML = `
+          <h3>${esc(s.name)}</h3>
+
+          <p class="muted">
+            Detected type: <b>${esc(s.type)}</b>
+            · Company ID ${esc(id)}
+            · Last refreshed ${new Date().toLocaleString('en-GB')}
+          </p>
+
+          <div class="grid">
+            ${metric('Employees', s.capacity
+              ? `${s.employees} / ${s.capacity}`
+              : s.employees)}
+            ${metric('Rating / stars', s.stars === null
+              ? 'Not supplied'
+              : `${s.stars}★`)}
+            ${metric('Average effectiveness', s.avgEffectiveness === null
+              ? 'Not available'
+              : s.avgEffectiveness.toFixed(2))}
+            ${metric('Inactive >3 days', s.inactive)}
+          </div>
+
+          <h3>General recommendations</h3>
+          <ul>
+            ${recs.map(x => `<li>${esc(x)}</li>`).join('')}
+          </ul>
+
+          <h3>Stock recommendations</h3>
+
+          ${stockPlan.status === 'unavailable'
+            ? `<p class="muted">
+                Stock data unavailable: ${esc(stockPlan.note)}.
+                Stock requires the company/stock API selection,
+                which is Limited access and director-only.
+              </p>`
+            : stockPlan.status === 'not-required'
+              ? `<p class="muted">
+                  N/A — this company has no stock items to manage.
+                </p>`
+              : `
+                <label>
+                  Target stock coverage
+                  <select id="tcm-stock-days"
+                    style="background:#202d3a;color:#fff;border:1px solid #8ba1b7;border-radius:7px;padding:8px">
+                    <option value="2" ${stockPlan.targetDays === 2 ? 'selected' : ''}>2 days</option>
+                    <option value="3" ${stockPlan.targetDays === 3 ? 'selected' : ''}>3 days</option>
+                    <option value="5" ${stockPlan.targetDays === 5 ? 'selected' : ''}>5 days</option>
+                    <option value="7" ${stockPlan.targetDays === 7 ? 'selected' : ''}>7 days</option>
+                  </select>
+                </label>
+                ${stockTable(stockPlan)}
+              `
+          }
+
+          <h3>Employees (${employees.length})</h3>
+
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Position</th>
+                  <th>Effectiveness</th>
+                  <th>Inactive days</th>
+                  <th>Addiction</th>
+                </tr>
+              </thead>
+
+              <tbody>
+                ${employeeRows || '<tr><td colspan="5">No employee data returned.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+
+          <h3>History (last 14 snapshots)</h3>
+
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>UK date</th>
+                  <th>Employees</th>
+                  <th>Average effectiveness</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${historyRows || '<tr><td colspan="3">No history yet.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+
+          <p class="muted">
+            ${hist.length} daily snapshots stored locally for this company.
+            Historical data starts accumulating after the first refresh.
+            Employee addiction is shown only when the individual employee
+            record or a matching Torn tooltip exposes it; otherwise it is
+            marked Unavailable. Stock recommendations use the company stock
+            endpoint and locally accumulated sales history.
+            The script never places orders automatically.
+          </p>
+        `;
+
+        const stockDaysSelect = panel.querySelector('#tcm-stock-days');
+
+        if (stockDaysSelect) {
+          stockDaysSelect.addEventListener('change', () => {
+            write(STORE.stockDays, stockDaysSelect.value);
+            refresh();
+          });
+        }
+      } catch (err) {
+        status(
+          `Could not load company data: ${err.message}. Check the company ID, API key access level and that the API key is valid.`,
+          true
+        );
+      }
+    }
+  }
+
+  ensureUI();
+
+  new MutationObserver(ensureUI).observe(
+    document.documentElement,
+    { childList: true, subtree: true }
+  );
+})();
